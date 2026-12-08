@@ -3,6 +3,7 @@
      <script src="(이 파일의 주소)" async></script>
    R 키, 또는 마우스를 움직이면 오른쪽 아래에 뜨는 "폰 리모컨" 단추 → QR 창 → 폰으로 찍기.
    폰에서 "다음/이전"을 누르면 이 페이지에 → / ← 키가 눌린 것처럼 전달한다.
+   폰의 마우스 판을 문지르면 화면 안의 가상 마우스가 움직이고, 톡 치면 그 자리를 누른다.
    인터넷이 안 되면 이 파일 자체가 불러와지지 않으므로 자료는 평소처럼 키보드로 넘어간다. */
 (function () {
   "use strict";
@@ -14,10 +15,12 @@
   var api = window.__lessonRemote = { url: "", connected: false };
   var KEY = "lessonRemote.";
   var db = "", room = "", owner = "";
-  var es = null, cache = null, snapshot = false, lastF = null, lastB = null;
+  var es = null, cache = null, snapshot = false, lastF = null, lastB = null, lastC = 0;
+  var px = null, py = null;                  // 폰이 마지막으로 보낸 마우스 자리(화면 기준 0~1)
+  var mouse = { x: .5, y: .5, tx: .5, ty: .5, placed: false, shown: false, movedAt: -1e9, raf: 0, over: null, hide: 0, el: null };
   var ready = null, state = "idle";          // idle | loading | ok | error
   var panelOpen = false, closeTimer = 0, tabTimer = 0;
-  var hostBusy = false, hostDirty = false;
+  var hostBusy = false, hostDirty = false, resizeTimer = 0;
   var box, root, tab, panel;
 
   function sget(k) { try { return sessionStorage.getItem(KEY + k) || ""; } catch (e) { return ""; } }
@@ -97,29 +100,40 @@
   }
 
   /* 폰은 "다음을 지금까지 몇 번, 이전을 몇 번 눌렀는지"를 보낸다.
-     지난번 숫자와의 차이만큼 넘기므로, 신호가 겹쳐 와도 누른 횟수가 빠지지 않는다. */
+     지난번 숫자와의 차이만큼 넘기므로, 신호가 겹쳐 와도 누른 횟수가 빠지지 않는다.
+     마우스는 화면 기준 자리(x, y: 0~1)와 누른 횟수(c)로 온다. */
   function onPhones(all, from, first) {
+    var fresh = false;
     if (!owner) {                              // 처음 연결한 폰만 받는다. 다른 폰의 칸은 읽지 않는다.
       var id = from || Object.keys(all)[0];
       if (!id || !all[id]) return;
       owner = id; sset("owner", owner);
       lastF = 0; lastB = 0;
+      fresh = true;
       connected();
     }
-    var rec = all[owner];
-    var f = rec ? +rec.f || 0 : 0, b = rec ? +rec.b || 0 : 0;
+    var rec = all[owner] || {};
+    var f = +rec.f || 0, b = +rec.b || 0, c = +rec.c || 0;
+    var hasXY = typeof rec.x === "number" && typeof rec.y === "number";
     if (first || lastF === null) {             // 지금까지의 기록은 넘기지 않고 기준으로만 삼는다(새로 고친 뒤 등)
-      lastF = f; lastB = b;
+      lastF = f; lastB = b; lastC = c;
+      if (hasXY) { px = rec.x; py = rec.y; }
       writeHost(); render();
       return;
     }
-    var df = f - lastF, dbk = b - lastB, i;
-    lastF = f; lastB = b;
+    if (fresh) { lastC = c; if (hasXY) { px = rec.x; py = rec.y; } }   // 연결하기 전의 마우스 기록은 따라 하지 않는다
+    var df = f - lastF, dbk = b - lastB, dc = c - lastC, i;
+    lastF = f; lastB = b; lastC = c;
+    if (hasXY && (rec.x !== px || rec.y !== py)) {
+      px = rec.x; py = rec.y;
+      moveTo(px, py);
+    }
     if (df >= 0 && dbk >= 0) {                 // 숫자가 줄었으면 폰을 새로 연 것이므로 넘기지 않는다
       for (i = 0; i < Math.min(dbk, 5); i++) press("ArrowLeft", 37);
       for (i = 0; i < Math.min(df, 5); i++) press("ArrowRight", 39);
     }
-    writeHost();
+    if (dc > 0) for (i = 0; i < Math.min(dc, 3); i++) click();
+    if (fresh || df || dbk || dc) writeHost();  // 마우스가 움직일 때마다 답하지는 않는다
   }
 
   function press(key, code) {
@@ -139,10 +153,113 @@
     if (!db || !room) return;
     if (hostBusy) { hostDirty = true; return; }
     hostBusy = true; hostDirty = false;
-    var body = JSON.stringify({ o: owner, a: (lastF || 0) + (lastB || 0), t: Date.now() });
+    var ratio = Math.round(window.innerWidth / Math.max(1, window.innerHeight) * 1000) / 1000;   // 폰이 세로 이동량을 맞추는 데 쓴다
+    var body = JSON.stringify({ o: owner, a: (lastF || 0) + (lastB || 0) + (lastC || 0), t: Date.now(), r: ratio });
     fetch(url("host"), { method: "PUT", body: body })
       .catch(function () { /* 다음 신호 때 다시 보낸다 */ })
       .then(function () { hostBusy = false; if (hostDirty) writeHost(); });
+  }
+
+  /* ── 가상 마우스 ──
+     진짜 마우스를 움직이는 것이 아니라, 화면 안에 화살표를 그리고 그 자리의 요소에게
+     "마우스가 여기로 왔다 / 여기를 눌렀다"는 신호를 보낸다. 이 페이지 안에서만 통한다. */
+  function moveTo(nx, ny) {
+    mouse.tx = Math.min(1, Math.max(0, nx));
+    mouse.ty = Math.min(1, Math.max(0, ny));
+    if (!mouse.placed) { mouse.x = mouse.tx; mouse.y = mouse.ty; mouse.placed = true; }
+    if (!mouse.raf) mouse.raf = requestAnimationFrame(glide);
+  }
+
+  function glide() {                           // 신호 사이사이를 부드럽게 잇는다
+    mouse.raf = 0;
+    var dx = mouse.tx - mouse.x, dy = mouse.ty - mouse.y;
+    if (Math.abs(dx) * window.innerWidth < .6 && Math.abs(dy) * window.innerHeight < .6) { mouse.x = mouse.tx; mouse.y = mouse.ty; }
+    else { mouse.x += dx * .32; mouse.y += dy * .32; }
+    place(true);
+    if (mouse.x !== mouse.tx || mouse.y !== mouse.ty) mouse.raf = requestAnimationFrame(glide);
+  }
+
+  function point() {
+    return {
+      x: Math.min(window.innerWidth - 1, Math.max(0, mouse.x * window.innerWidth)),
+      y: Math.min(window.innerHeight - 1, Math.max(0, mouse.y * window.innerHeight))
+    };
+  }
+
+  function place(moved) {
+    var p = point();
+    if (mouse.el) {
+      mouse.el.style.transform = "translate3d(" + p.x.toFixed(1) + "px," + p.y.toFixed(1) + "px,0)";
+      mouse.el.classList.add("show");
+      mouse.shown = true;
+      clearTimeout(mouse.hide);
+      mouse.hide = setTimeout(function () { mouse.shown = false; mouse.el.classList.remove("show"); }, 4000);
+    }
+    var el = under(p);
+    hover(el, p);
+    if (moved) { mouse.movedAt = Date.now(); fire(el, "pointermove", p); fire(el, "mousemove", p); }
+    return el;
+  }
+
+  function under(p) {
+    var el = document.elementFromPoint(p.x, p.y);
+    if (el === box) el = root.elementFromPoint(p.x, p.y) || el;   // 리모컨 창 위라면 그 안의 단추를 찾는다
+    return el || document.documentElement;
+  }
+
+  function chain(el) {
+    var a = [];
+    while (el) { if (el.nodeType === 1) a.push(el); el = el.parentNode || el.host; }
+    return a;
+  }
+
+  function hover(el, p) {                      // 마우스가 다른 요소 위로 옮겨 갔을 때의 신호
+    var old = mouse.over;
+    if (el === old) return;
+    mouse.over = el;
+    var was = old && old.isConnected ? chain(old) : [], now = chain(el);
+    if (was.length) {
+      fire(old, "pointerout", p, { related: el }); fire(old, "mouseout", p, { related: el });
+      was.forEach(function (n) {
+        if (now.indexOf(n) < 0) { fire(n, "pointerleave", p, { related: el, flat: true }); fire(n, "mouseleave", p, { related: el, flat: true }); }
+      });
+    }
+    fire(el, "pointerover", p, { related: old }); fire(el, "mouseover", p, { related: old });
+    now.slice().reverse().forEach(function (n) {
+      if (was.indexOf(n) < 0) { fire(n, "pointerenter", p, { related: old, flat: true }); fire(n, "mouseenter", p, { related: old, flat: true }); }
+    });
+  }
+
+  function fire(el, type, p, o) {
+    o = o || {};
+    var init = {
+      bubbles: !o.flat, cancelable: !o.flat, composed: true, view: window,
+      clientX: p.x, clientY: p.y, screenX: p.x + (window.screenX || 0), screenY: p.y + (window.screenY || 0),
+      button: 0, buttons: o.down ? 1 : 0, detail: o.detail || 0, relatedTarget: o.related || null
+    };
+    var ev;
+    if (type.indexOf("pointer") === 0 && window.PointerEvent) {
+      init.pointerId = 1; init.pointerType = "mouse"; init.isPrimary = true; init.width = 1; init.height = 1; init.pressure = o.down ? .5 : 0;
+      ev = new PointerEvent(type, init);
+    } else if (type.indexOf("pointer") === 0) return;
+    else ev = new MouseEvent(type, init);
+    try { el.dispatchEvent(ev); } catch (e) { /* 요소가 사라졌으면 넘어간다 */ }
+  }
+
+  /* 폰에서 톡 쳤을 때. 마우스를 움직인 지 30초가 넘었으면 화살표를 다시 보여 주기만 한다
+     (폰을 쥐다가 판을 스친 것이 엉뚱한 자리를 누르지 않게). 그다음 톡부터는 누른다. */
+  function click() {
+    if (Date.now() - mouse.movedAt > 30000) { mouse.placed = true; mouse.movedAt = Date.now(); mouse.x = mouse.tx; mouse.y = mouse.ty; place(false); return; }
+    mouse.x = mouse.tx; mouse.y = mouse.ty;
+    var el = place(false), p = point();
+    fire(el, "pointerdown", p, { down: true }); fire(el, "mousedown", p, { down: true, detail: 1 });
+    fire(el, "pointerup", p); fire(el, "mouseup", p, { detail: 1 });
+    fire(el, "click", p, { detail: 1 });
+    if (mouse.el) {
+      mouse.el.classList.remove("tap");
+      void mouse.el.offsetWidth;
+      mouse.el.classList.add("tap");
+    }
   }
 
   function start() {
@@ -163,7 +280,8 @@
   function reset() {                           // 다른 폰으로 바꾸기: 새 방, 새 QR
     owner = ""; sset("owner", "");
     room = randomId(20); sset("room", room);
-    lastF = null; lastB = null; snapshot = false;
+    lastF = null; lastB = null; lastC = 0; snapshot = false;
+    px = py = null; mouse.placed = false;
     api.connected = false;
     api.url = BASE + "#" + room;
     connect();
@@ -174,26 +292,32 @@
   var CSS =
     ":host{all:initial}" +
     "*{box-sizing:border-box;font-family:system-ui,'Malgun Gothic','Apple SD Gothic Neo',sans-serif}" +
-    ".tab{position:fixed;right:18px;bottom:18px;display:flex;align-items:center;gap:8px;padding:10px 16px;border:1px solid rgba(255,255,255,.3);border-radius:999px;" +
-    "background:rgba(27,34,48,.88);color:#fff;font-size:15px;font-weight:600;cursor:pointer;opacity:0;pointer-events:none;transition:opacity .35s}" +
+    ".tab{position:fixed;right:18px;bottom:18px;display:flex;align-items:center;gap:9px;padding:10px 14px 10px 15px;border:1px solid rgba(237,240,232,.16);border-radius:999px;" +
+    "background:rgba(19,37,31,.94);color:#edf0e8;font-size:15px;font-weight:500;cursor:pointer;opacity:0;pointer-events:none;transition:opacity .35s}" +
     ".tab.show{opacity:1;pointer-events:auto}" +
-    ".tab:hover{background:rgba(27,34,48,1)}" +
-    ".tab kbd{font:inherit;font-size:12px;font-weight:700;padding:1px 6px;border-radius:5px;background:rgba(255,255,255,.18)}" +
-    ".dot{width:9px;height:9px;border-radius:50%;background:#8a93a3;flex:none}" +
-    ".dot.on{background:#4ade80}" +
-    ".panel{position:fixed;right:18px;bottom:18px;width:min(340px,calc(100vw - 36px));padding:20px;border-radius:18px;" +
-    "background:#1b2230;color:#fff;border:1px solid rgba(255,255,255,.16);box-shadow:0 18px 50px rgba(0,0,0,.45);text-align:center}" +
+    ".tab:hover{background:#1c352d}" +
+    ".tab kbd{font:inherit;font-size:12px;padding:1px 7px;border-radius:6px;background:rgba(237,240,232,.13);color:#c3cfc7}" +
+    ".dot{width:8px;height:8px;border-radius:50%;background:#5d7269;flex:none}" +
+    ".dot.on{background:#9be0b4}" +
+    ".panel{position:fixed;right:18px;bottom:18px;width:min(320px,calc(100vw - 36px));padding:18px;border-radius:24px;" +
+    "background:#13251f;color:#edf0e8;border:1px solid rgba(237,240,232,.14);box-shadow:0 20px 60px rgba(8,18,15,.5);text-align:left}" +
     ".panel[hidden]{display:none}" +
-    ".head{display:flex;align-items:center;justify-content:center;gap:8px;font-size:14px;font-weight:600;color:#c9d1de;" +
-    "padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid rgba(255,255,255,.14)}" +
-    ".title{font-size:19px;font-weight:700;margin:0 0 14px}" +
-    ".qr{width:min(260px,100%);aspect-ratio:1;margin:0 auto 14px;padding:10px;border-radius:12px;background:#fff}" +
+    ".head{display:flex;align-items:center;gap:9px;font-size:13px;color:#93a69c;margin:2px 4px 12px}" +
+    ".title{font-size:21px;font-weight:600;line-height:1.3;letter-spacing:-.01em;margin:0 4px 14px}" +
+    ".qr{width:100%;aspect-ratio:1;margin:0 0 14px;padding:14px;border-radius:16px;background:#edf0e8}" +
     ".qr svg{display:block;width:100%;height:100%}" +
-    ".note{font-size:14px;line-height:1.55;color:#c9d1de;margin:0 0 16px;word-break:keep-all}" +
-    ".btn{display:block;width:100%;padding:12px;border-radius:10px;border:1px solid rgba(255,255,255,.28);background:transparent;" +
-    "color:#fff;font-size:15px;font-weight:600;cursor:pointer}" +
+    ".qr svg rect{fill:#edf0e8}.qr svg path{fill:#13251f}" +
+    ".note{font-size:14px;line-height:1.6;color:#93a69c;margin:0 4px 16px;word-break:keep-all}" +
+    ".btn{display:block;width:100%;padding:13px 16px;border:0;border-radius:14px;background:#1c352d;" +
+    "color:#edf0e8;font-size:15px;font-weight:500;text-align:left;cursor:pointer}" +
     ".btn + .btn{margin-top:8px}" +
-    ".btn:hover{background:rgba(255,255,255,.1)}";
+    ".btn:hover{background:#24423a}" +
+    ".cur{position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;opacity:0;transition:opacity .6s;will-change:transform}" +
+    ".cur.show{opacity:1;transition-duration:.12s}" +
+    ".cur svg{position:absolute;left:-4px;top:-3px;width:34px;height:34px;filter:drop-shadow(0 2px 3px rgba(0,0,0,.4))}" +
+    ".cur::after{content:'';position:absolute;left:-24px;top:-24px;width:48px;height:48px;border-radius:50%;border:3px solid #f0d36b;opacity:0}" +
+    ".cur.tap::after{animation:tap .45s ease-out}" +
+    "@keyframes tap{0%{opacity:.95;transform:scale(.3)}100%{opacity:0;transform:scale(1.2)}}";
 
   function h(tag, cls, text) {
     var e = document.createElement(tag);
@@ -217,7 +341,9 @@
     tab.addEventListener("click", function () { toggle(true); });
     panel = h("div", "panel");
     panel.hidden = true;
-    root.append(tab, panel);
+    mouse.el = h("div", "cur");                  // 가상 마우스 화살표
+    mouse.el.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 2v17l4.6-4.1 3 6.7 2.8-1.2-3-6.6h6.2z" fill="#edf0e8" stroke="#13251f" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+    root.append(tab, panel, mouse.el);
 
     // 이 창을 누른 것이 수업 자료의 "화면을 누르면 다음" 동작으로 번지지 않게 한다
     ["click", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend"].forEach(function (t) {
@@ -225,7 +351,11 @@
     });
     (document.body || document.documentElement).appendChild(box);
 
-    window.addEventListener("mousemove", function () { showTab(2600); }, { passive: true });
+    window.addEventListener("mousemove", function (e) { if (e.isTrusted) showTab(2600); }, { passive: true });   // 가상 마우스로는 뜨지 않는다
+    window.addEventListener("resize", function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function () { if (owner) writeHost(); if (mouse.shown) place(false); }, 400);
+    });
     window.addEventListener("keydown", function (e) {
       if (!e.isTrusted || e.ctrlKey || e.altKey || e.metaKey) return;
       var t = e.target;
@@ -278,7 +408,7 @@
       panel.appendChild(h("p", "note", "리모컨이 아직 설정되지 않았습니다."));
     } else if (on) {
       panel.appendChild(h("p", "title", "폰으로 넘길 수 있습니다"));
-      panel.appendChild(h("p", "note", "폰에서 ‘다음’을 누르면 화면이 넘어갑니다."));
+      panel.appendChild(h("p", "note", "폰에서 ‘다음’을 누르면 화면이 넘어가고, 마우스 판을 문지르면 화살표가 움직입니다."));
       var change = h("button", "btn", "다른 폰으로 바꾸기");
       change.type = "button";
       change.addEventListener("click", reset);
@@ -291,7 +421,7 @@
       q.make();
       qr.innerHTML = q.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
       panel.appendChild(qr);
-      panel.appendChild(h("p", "note", "폰 카메라로 QR 코드를 찍으세요. 처음 연결한 폰 한 대만 화면을 넘길 수 있습니다."));
+      panel.appendChild(h("p", "note", "폰 카메라로 QR 코드를 찍으세요. 처음 연결한 폰 한 대만 쓸 수 있습니다."));
     }
     var close = h("button", "btn", "닫기");
     close.type = "button";
