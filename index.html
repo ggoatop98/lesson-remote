@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#1b2230">
+<link rel="icon" href="data:,">
+<title>수업 리모컨</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column; gap: 14px;
+    padding: calc(14px + env(safe-area-inset-top)) 14px calc(14px + env(safe-area-inset-bottom));
+    background: #1b2230; color: #fff;
+    font-family: system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+    overflow: hidden; touch-action: manipulation; user-select: none; -webkit-user-select: none;
+  }
+  header {
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    min-height: 44px; padding: 0 12px; font-size: 17px; font-weight: 600; text-align: center; word-break: keep-all;
+  }
+  #dot { width: 11px; height: 11px; border-radius: 50%; background: #8a93a3; flex: none; }
+  body[data-state="ok"] #dot { background: #4ade80; }
+  body[data-state="wait"] #dot { background: #fbbf24; }
+  body[data-state="bad"] #dot { background: #f87171; }
+  button {
+    border: 0; border-radius: 22px; font: inherit; font-weight: 800; color: #1b2230; cursor: pointer;
+    transition: transform .08s, filter .08s;
+  }
+  button:active { transform: scale(.97); filter: brightness(.9); }
+  button:disabled { opacity: .35; }
+  #next { flex: 1; background: #e6b340; font-size: 64px; }
+  #prev { height: 22%; min-height: 96px; background: transparent; color: #fff; border: 2px solid rgba(255, 255, 255, .35); font-size: 30px; }
+</style>
+</head>
+<body data-state="wait">
+<header><span id="dot"></span><span id="status">연결하는 중…</span></header>
+<button id="next" type="button" disabled>다음</button>
+<button id="prev" type="button" disabled>이전</button>
+
+<script src="config.js"></script>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var db = String((window.LESSON_REMOTE && window.LESSON_REMOTE.db) || "").replace(/\/+$/, "");
+  var room = (location.hash || "").slice(1);
+  var valid = /^[a-z0-9]{20,32}$/.test(room);
+  var host = null, es = null;
+  var busy = false, dirty = false, failed = false, retry = 0, pressedAt = 0, wake = null;
+
+  function randomId(n) {
+    var abc = "abcdefghijkmnpqrstuvwxyz23456789", a = new Uint8Array(n), s = "";
+    crypto.getRandomValues(a);
+    for (var i = 0; i < n; i++) s += abc[a[i] & 31];
+    return s;
+  }
+
+  /* 이 폰의 이름표와 누른 횟수. 페이지를 다시 열어도 같은 폰으로 알아보도록 폰에 적어 둔다. */
+  var me = { id: randomId(16), f: 0, b: 0 };
+  try {
+    var saved = JSON.parse(localStorage.getItem("lessonRemote") || "null");
+    if (saved && saved.room === room && typeof saved.id === "string") me = { id: saved.id, f: +saved.f || 0, b: +saved.b || 0 };
+  } catch (e) { /* 저장된 것이 없으면 새로 시작한다 */ }
+  function save() {
+    try { localStorage.setItem("lessonRemote", JSON.stringify({ room: room, id: me.id, f: me.f, b: me.b })); } catch (e) { /* 저장이 막혀 있어도 동작한다 */ }
+  }
+
+  function url(name) { return db + "/rooms/" + room + "/" + name + ".json"; }
+
+  /* 한 번에 하나씩 보낸다. 보내는 중에 또 누르면 끝난 뒤 최신 숫자를 다시 보낸다. */
+  function send() {
+    if (busy) { dirty = true; return; }
+    busy = true; dirty = false;
+    clearTimeout(retry);
+    fetch(url("p/" + me.id), { method: "PUT", body: JSON.stringify({ f: me.f, b: me.b }) })
+      .then(function (r) { if (!r.ok) throw new Error(String(r.status)); failed = false; })
+      .catch(function () { failed = true; })
+      .then(function () {
+        busy = false;
+        if (dirty) send();
+        else if (failed) retry = setTimeout(send, 1500);
+        show();
+      });
+  }
+
+  function listen() {
+    if (es) es.close();
+    es = new EventSource(url("host"));
+    es.addEventListener("put", function (e) {
+      var m;
+      try { m = JSON.parse(e.data); } catch (x) { return; }
+      if (!m) return;
+      if (!m.path || m.path === "/") host = m.data;
+      else if (host && typeof host === "object") host[m.path.replace(/^\//, "")] = m.data;
+      show();
+    });
+  }
+
+  function show() {
+    var state, text, usable = false;
+    var mine = host && host.o === me.id;
+    if (!db) { state = "bad"; text = "리모컨이 아직 설정되지 않았습니다."; }
+    else if (!valid) { state = "bad"; text = "화면의 QR 코드를 다시 찍어 주세요."; }
+    else if (host && host.o && !mine) { state = "bad"; text = "다른 폰이 이미 연결되어 있습니다."; }
+    else if (failed) { state = "bad"; text = "신호가 가지 않습니다. 인터넷 연결을 확인하세요."; usable = true; }
+    else if (!mine) { state = "wait"; text = "수업 화면을 찾는 중…"; usable = true; }
+    else if ((+host.a || 0) !== me.f + me.b && Date.now() - pressedAt > 4000) { state = "wait"; text = "화면이 응답하지 않습니다. 자료가 열려 있는지 확인하세요."; usable = true; }
+    else { state = "ok"; text = "연결됨"; usable = true; }
+    document.body.dataset.state = state;
+    $("status").textContent = text;
+    $("next").disabled = $("prev").disabled = !usable;
+  }
+
+  function tap(which) {
+    me[which] += 1;
+    pressedAt = Date.now();
+    save();
+    send();
+    if (navigator.vibrate) navigator.vibrate(12);
+    keepAwake();
+    show();
+  }
+
+  /* 수업 중에 폰 화면이 꺼지지 않게 한다(지원하는 폰에서만) */
+  function keepAwake() {
+    if (wake || !navigator.wakeLock) return;
+    navigator.wakeLock.request("screen").then(function (w) {
+      wake = w;
+      w.addEventListener("release", function () { wake = null; });
+    }, function () { /* 허용되지 않으면 그냥 둔다 */ });
+  }
+
+  $("next").addEventListener("click", function () { tap("f"); });
+  $("prev").addEventListener("click", function () { tap("b"); });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState !== "visible" || !db || !valid) return;
+    keepAwake();
+    if (!es || es.readyState === 2) listen();
+    send();
+  });
+
+  show();
+  if (db && valid) {
+    save();
+    listen();
+    send();                      // 첫 신호: "이 폰이 연결하려 합니다"
+    setInterval(show, 1000);
+  }
+})();
+</script>
+</body>
+</html>
