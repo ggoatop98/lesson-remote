@@ -17,7 +17,7 @@
   var db = "", room = "", owner = "";
   var es = null, cache = null, snapshot = false, lastF = null, lastB = null, lastC = 0;
   var px = null, py = null;                  // 폰이 마지막으로 보낸 마우스 자리(화면 기준 0~1)
-  var mouse = { x: .5, y: .5, tx: .5, ty: .5, placed: false, shown: false, movedAt: -1e9, raf: 0, over: null, hide: 0, el: null };
+  var mouse = { x: .5, y: .5, tx: .5, ty: .5, placed: false, shown: false, movedAt: -1e9, raf: 0, at: 0, over: null, hide: 0, el: null };
   var ready = null, state = "idle";          // idle | loading | ok | error
   var panelOpen = false, closeTimer = 0, tabTimer = 0;
   var hostBusy = false, hostDirty = false, resizeTimer = 0;
@@ -170,13 +170,19 @@
     if (!mouse.raf) mouse.raf = requestAnimationFrame(glide);
   }
 
-  function glide() {                           // 신호 사이사이를 부드럽게 잇는다
+  /* 신호 사이사이를 부드럽게 잇는다. 화면 주사율과 상관없이 같은 빠르기로 따라가도록 지난 시간으로 계산한다
+     (남은 거리의 약 3분의 2를 0.03초마다 좁힌다 → 폰 신호보다 0.03초쯤 뒤따른다). */
+  function glide(now) {
     mouse.raf = 0;
+    var dt = mouse.at ? Math.min(80, Math.max(1, now - mouse.at)) : 16;
+    mouse.at = now;
+    var k = 1 - Math.exp(-dt / 28);
     var dx = mouse.tx - mouse.x, dy = mouse.ty - mouse.y;
     if (Math.abs(dx) * window.innerWidth < .6 && Math.abs(dy) * window.innerHeight < .6) { mouse.x = mouse.tx; mouse.y = mouse.ty; }
-    else { mouse.x += dx * .32; mouse.y += dy * .32; }
+    else { mouse.x += dx * k; mouse.y += dy * k; }
     place(true);
     if (mouse.x !== mouse.tx || mouse.y !== mouse.ty) mouse.raf = requestAnimationFrame(glide);
+    else mouse.at = 0;
   }
 
   function point() {
